@@ -468,6 +468,8 @@ const arrayOf =
 // --- Fetch helper -----------------------------------------------------------
 
 export const DEFAULT_BACKEND_TIMEOUT_MS = 10_000
+export const DEFAULT_BACKEND_MAX_RETRIES = 2
+export const DEFAULT_BACKEND_RETRY_DELAY_MS = 250
 
 export interface BackendRequestOptions {
   signal?: AbortSignal
@@ -506,6 +508,14 @@ function combineSignals(
   return { signal: controller.signal, cleanup }
 }
 
+function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason ?? new Error('Request was aborted'))
+    const timer = setTimeout(resolve, delayMs)
+    signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason ?? new Error('Request was aborted')) }, { once: true })
+  })
+}
+
 const inFlightGets = new Map<string, Promise<unknown>>()
 
 async function get<T>(
@@ -533,30 +543,33 @@ async function get<T>(
     const { signal, cleanup } = combineSignals(timeoutMs, userSignal)
 
     let res: Response
-    try {
-      res = await fetch(`${base}${path}`, {
-        headers: { accept: 'application/json', [REQUEST_ID_HEADER]: requestId },
-        // Indexed data changes often; never serve a stale cache.
-        cache: 'no-store',
-        signal,
-      })
-    } catch (cause) {
-      if (signal.aborted) {
-        const msg =
-          signal.reason instanceof Error
-            ? signal.reason.message
-            : String(signal.reason ?? 'Request aborted or timed out')
-        throw new BackendError(msg, null, requestId)
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await fetch(`${base}${path}`, {
+          headers: { accept: 'application/json', [REQUEST_ID_HEADER]: requestId },
+          // Indexed data changes often; never serve a stale cache.
+          cache: 'no-store',
+          signal,
+        })
+      } catch (cause) {
+        if (signal.aborted) {
+          const msg =
+            signal.reason instanceof Error
+              ? signal.reason.message
+              : String(signal.reason ?? 'Request aborted or timed out')
+          throw new BackendError(msg, null, requestId)
+        }
+        // Backend down / CORS / network.
+        throw new BackendError(
+          `Backend unreachable: ${cause instanceof Error ? cause.message : String(cause)}`,
+          null,
+          requestId
+        )
       }
-      // Backend down / CORS / network.
-      throw new BackendError(
-        `Backend unreachable: ${cause instanceof Error ? cause.message : String(cause)}`,
-        null,
-        requestId
-      )
-    } finally {
-      cleanup()
+      if (res.status < 500 || res.status > 599 || attempt >= DEFAULT_BACKEND_MAX_RETRIES) break
+      await waitForRetry(DEFAULT_BACKEND_RETRY_DELAY_MS * 2 ** attempt, signal)
     }
+    cleanup()
     if (!res.ok) {
       throw new BackendError(
         `Backend responded ${res.status}`,
@@ -835,7 +848,13 @@ async function signedPost<T>(
     if (!res.ok && !acceptResponse?.(res.status, payload)) {
       const detail =
         isRecord(payload) && isString(payload.error) && payload.error ? payload.error : null
-      throw new BackendError(detail ?? `Backend responded ${res.status}`, res.status)
+      throw new BackendError(
+        detail ??
+          (res.status === 401
+            ? 'Your backend session has expired. Please reconnect and try again.'
+            : `Backend responded ${res.status}`),
+        res.status
+      )
     }
     if (!validate(payload)) {
       throw new BackendError(`Backend response for ${path} did not match the expected shape`)
@@ -1105,12 +1124,7 @@ export const backend = {
   ) =>
     post(`/api/admin/failed-events/${encodeURIComponent(String(id))}/re-evaluate`, signer, options),
 
-  /** Batch-resolve all quarantined/failed events. Requires a signed
-   *  StellarSignature header (#555). */
-  batchResolveFailedEvents: (signer: AuthSigner, options?: BackendRequestOptions | AbortSignal) =>
-    post(`/api/admin/failed-events/batch-resolve`, signer, options),
-
-  /** Daily loan aggregates for a historical view (#555). */
+  /** Daily loan aggregates for a historical view (#709). */
   getStatsHistory: (options?: BackendRequestOptions | AbortSignal) =>
     get<{ data: BackendStatsHistoryDay[] }>(
       '/api/stats/history',

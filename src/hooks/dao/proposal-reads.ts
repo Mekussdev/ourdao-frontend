@@ -5,7 +5,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { useWallet } from '@/lib/wallet'
 import { isContractConfigured } from '@/lib/stellar'
 import { daoRead } from '@/lib/dao-client'
-import { backend } from '@/lib/backend'
+import { backend, type BatchResolveFailedEventsInput } from '@/lib/backend'
 import { isBackendConfigured } from '@/lib/backend-config'
 import {
   asBigInt,
@@ -421,7 +421,7 @@ export function useBatchResolveFailedEvents() {
   const [isPending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const batchResolve = useCallback(async (): Promise<boolean> => {
+  const batchResolve = useCallback(async (input: BatchResolveFailedEventsInput): Promise<boolean> => {
     if (!address || !signMessage) {
       setError('Connect your wallet first')
       return false
@@ -430,7 +430,7 @@ export function useBatchResolveFailedEvents() {
     setError(null)
     try {
       const result = await serializePerAddress(address, () =>
-        backend.batchResolveFailedEvents({ address, signMessage })
+        backend.batchResolveFailedEvents(input, { address, signMessage })
       )
       if (!result.ok) {
         setError(result.message)
